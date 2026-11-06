@@ -1,0 +1,119 @@
+* for lens controls we use:
+"""
+  <!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>White Frames</title>
+    <style>
+        body, html, #goo, #ui { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }
+        #goo, #ui { position: absolute; top: 0; left: 0; }
+        #goo { filter: url('#f'); pointer-events: none; }
+        #ui { z-index: 1; }
+        .frame { position: absolute; background: #fff; box-sizing: border-box; touch-action: none; cursor: grab; }
+        .frame.dragging { cursor: grabbing; }
+        .ghost { position: absolute; background: #fff; opacity: 0.5; filter: blur(0px); }
+        .handle { position: absolute; width: 30px; height: 30px; display: none; z-index: 20; }
+        .frame.sel .handle { display: block; }
+        .nw { top: -15px; left: -15px; cursor: nwse-resize; }
+        .ne { top: -15px; right: -15px; cursor: nesw-resize; }
+        .sw { bottom: -15px; left: -15px; cursor: nesw-resize; }
+        .se { bottom: -15px; right: -15px; cursor: nwse-resize; }
+    </style>
+</head>
+<body>
+    <svg style="position: absolute; width: 0; height: 0;">
+        <defs>
+            <filter id="f">
+                <feColorMatrix in="SourceGraphic" values="1 0 0 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 100 -60" result="t" />
+                <feGaussianBlur in="t" stdDeviation="0.8" />
+            </filter>
+        </defs>
+    </svg>
+    <div id="goo"></div><div id="ui"></div>
+    <script>
+        const s = { m: '', f: null, x: 0, y: 0, l: 0, t: 0, w: 0, h: 0, hdl: null };
+        const ui = document.getElementById('ui'), goo = document.getElementById('goo');
+
+        const sync = (f) => {
+            const g = f._g;
+            g.style.cssText = `left:${f.style.left};top:${f.style.top};width:${f.style.width};height:${f.style.height};border-radius:${f.style.borderRadius};--blur:${f.dataset.r}px`;
+            g.style.filter = `blur(${f.dataset.r}px)`;
+        };
+
+        window.onmousedown = (e) => {
+            const t = e.target;
+            if (s.f) s.f.classList.remove('sel');
+            
+            if (t.className.includes('handle')) {
+                s.m = 'R'; s.hdl = t.dataset.p;
+            } else if (t.closest('.frame')) {
+                s.m = 'M'; s.f = t.closest('.frame');
+                s.f.classList.add('sel');
+                ui.appendChild(s.f); goo.appendChild(s.f._g); // Bring to front
+            } else {
+                s.m = 'D';
+                const f = document.createElement('div'), g = document.createElement('div');
+                f.className = 'frame sel'; f.dataset.r = 0;
+                f.style.left = e.clientX + 'px'; f.style.top = e.clientY + 'px';
+                g.className = 'ghost'; f._g = g;
+                ['nw','ne','sw','se'].forEach(p => {
+                    const h = document.createElement('div');
+                    h.className = 'handle ' + p; h.dataset.p = p; f.appendChild(h);
+                });
+                ui.appendChild(f); goo.appendChild(g); s.f = f;
+            }
+            
+            if (s.f) {
+                s.x = e.clientX; s.y = e.clientY;
+                s.l = s.f.offsetLeft; s.t = s.f.offsetTop;
+                s.w = s.f.offsetWidth; s.h = s.f.offsetHeight;
+                if(s.m === 'M') s.f.classList.add('dragging');
+            }
+        };
+
+        window.onmousemove = (e) => {
+            if (!s.m) return;
+            const dx = e.clientX - s.x, dy = e.clientY - s.y;
+            
+            if (s.m === 'D') {
+                s.f.style.width = Math.abs(dx) + 'px'; s.f.style.height = Math.abs(dy) + 'px';
+                s.f.style.left = (dx < 0 ? e.clientX : s.x) + 'px';
+                s.f.style.top = (dy < 0 ? e.clientY : s.y) + 'px';
+            } else if (s.m === 'M') {
+                s.f.style.left = (s.l + dx) + 'px'; s.f.style.top = (s.t + dy) + 'px';
+            } else if (s.m === 'R') {
+                let w = s.w, h = s.h, l = s.l, t = s.t;
+                if (s.hdl.includes('e')) w += dx;
+                if (s.hdl.includes('s')) h += dy;
+                if (s.hdl.includes('w')) { w -= dx; l += dx; }
+                if (s.hdl.includes('n')) { h -= dy; t += dy; }
+                if (w > 20) { s.f.style.width = w + 'px'; s.f.style.left = l + 'px'; }
+                if (h > 20) { s.f.style.height = h + 'px'; s.f.style.top = t + 'px'; }
+            }
+            sync(s.f);
+        };
+
+        window.onmouseup = () => {
+            if (s.m === 'D' && parseFloat(s.f.style.width) < 10) { s.f.remove(); s.f._g.remove(); s.f = null; }
+            if (s.f) s.f.classList.remove('dragging');
+            s.m = '';
+        };
+
+        window.onwheel = (e) => {
+            if (!s.f) return;
+            let r = parseFloat(s.f.dataset.r) - e.deltaY * 0.5;
+            s.f.dataset.r = Math.max(0, Math.min(40, r));
+            s.f.style.borderRadius = s.f.dataset.r + 'px';
+            sync(s.f);
+        };
+
+        window.onkeydown = (e) => {
+            if ((e.key == 'Backspace' || e.key == 'Delete') && s.f) {
+                s.f._g.remove(); s.f.remove(); s.f = null;
+            }
+        };
+    </script>
+</body>
+</html>
