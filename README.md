@@ -71,6 +71,13 @@ Verified offline: both shader looks render as intended over the synthetic deskto
 and starts. **Not verified live:** the session that built this had no Screen Recording permission,
 so the overlay itself, mouse pass-through, the hotkey and SYSTEM mode still need a run from Terminal.
 
+Live, from iori's screenshots the same day: LIQUID paints the February look over real windows;
+PASS lets clicks through (Ghostty took focus under the overlay); SYSTEM draws Apple's glass but the
+Regular style came out as a dark frosted slab, so SYSTEM now defaults to the Clear style (FROST
+under 0.5 = Clear, above = Regular; R resets a saved scene to the new default). The HUD title
+showed "PASS ,Ä¬ clicks…": `%s` formatted the UTF-8 dash as Mac Roman, fixed. GLASS and the
+hotkey are still unseen live.
+
 What changed from the February MVP:
 - Geometry in points, y down, for drawing and hit-testing alike. The MVP drew frames wider than
   their hit boxes by the screen's aspect ratio.

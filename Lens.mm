@@ -86,7 +86,7 @@ static Params presetFor(Mode m) {
     case MODE_LIQUID:  // the February look: strong, unfrosted, no shadow
       return {34, 26, 0.7, 0, 1, 1.45, 0.08, 0, 0, 1.2, 0, 0.25, 0, 30, 70, 40};
     case MODE_SYSTEM:  // frames are Apple's; these only shape the paint layer
-      return {18, 22, 1.0, 0, 1, 1.5, 0.03, 1.2, 0.04, 1.25, 0.5, 0.7, 0.0, 36, 40, 0};
+      return {18, 22, 1.0, 0, 1, 1.5, 0.03, 0.0, 0.04, 1.25, 0.5, 0.7, 0.0, 36, 40, 0};
     default:  // GLASS: close to macOS 26 Liquid Glass
       return {18, 22, 1.0, 0, 1, 1.5, 0.03, 1.2, 0.04, 1.25, 0.5, 0.7, 0.45, 36, 40, 0};
   }
@@ -609,13 +609,15 @@ enum InputMode { INPUT_EDIT, INPUT_PASS, INPUT_PAINT };
     [val drawAtPoint:NSMakePoint(bar.origin.x + barW + 8, py + 2) withAttributes:a];
     py += rowH + 1;
   }
-  NSString *title = [NSString stringWithFormat:@"%s · %s", kModeNames[_scene->mode],
-                                               _input == INPUT_EDIT ? "EDIT — drag to draw a lens"
-                                               : _input == INPUT_PASS ? "PASS — clicks reach the desktop"
-                                                                      : (_eraser ? "PAINT — erasing" : "PAINT")];
+  // %s formats C strings in the system encoding (Mac Roman), which garbles "·" and "—": build the
+  // line from NSString literals instead.
+  NSString *inputName = _input == INPUT_EDIT ? @"EDIT — drag to draw a lens"
+                        : _input == INPUT_PASS ? @"PASS — clicks reach the desktop"
+                                               : (_eraser ? @"PAINT — erasing" : @"PAINT");
+  NSString *title = [NSString stringWithFormat:@"%@ · %@", @(kModeNames[_scene->mode]), inputName];
   [title drawAtPoint:NSMakePoint(x0, py + 4) withAttributes:white];
   if (_scene->mode == MODE_SYSTEM)
-    [@"frames: Apple glass (NSGlassEffectView) · RADIUS, MERGE apply · paint: shader"
+    [@"frames: Apple glass · RADIUS, MERGE apply · FROST under 0.5 = clear, above = regular · paint: shader"
         drawAtPoint:NSMakePoint(x0, py + 18) withAttributes:white];
 }
 @end
@@ -1104,6 +1106,10 @@ enum Edge { EDGE_L = 1, EDGE_R = 2, EDGE_T = 4, EDGE_B = 8 };
     NSGlassEffectView *g = _glassViews[i];
     if (!NSEqualRects(g.frame, r)) g.frame = r;
     if (g.cornerRadius != _s.lenses[i].radius) g.cornerRadius = _s.lenses[i].radius;
+    // Regular glass came out as a dark frosted slab over the desktop (iori's screenshot,
+    // 2026-11-06); Clear is the see-through variant. FROST picks between them.
+    NSGlassEffectViewStyle st = _s.p().frost < 0.5f ? NSGlassEffectViewStyleClear : NSGlassEffectViewStyleRegular;
+    if (g.style != st) g.style = st;
   }
 }
 
