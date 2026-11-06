@@ -1,194 +1,237 @@
+// Lens — glass v2.
+//
+// Geometry is in points, y down, origin top-left: the same space as the view and the lenses.
+// The glass is a slab whose height comes from a signed distance field (the smooth union of rounded
+// boxes) plus a painted height map. A ray straight down through the slab is bent by Snell's law at
+// the curved top surface and travels to the base plane: the horizontal distance it covers is the
+// offset into the captured screen. Each colour channel gets its own index of refraction (dispersion).
+// On top: frost (a blurred, mip-mapped backdrop), a pull toward the lens centre (magnification),
+// saturation, a tint that adapts to the backdrop's brightness, a Fresnel rim with two specular
+// lights, and a soft drop shadow outside the shape.
+
 #include <metal_stdlib>
 using namespace metal;
 
-struct VertexOut {
-    float4 position [[position]];
-    float2 uv;
-    float2 screenUV;
-};
-
 struct Lens {
-    float2 position;
-    float2 size;
-    float borderRadius; 
-    float _pad; // Alignment
+    float2 center;   // points
+    float2 half_;    // half size, points
+    float radius;    // corner radius, points
+    float _pad;
 };
 
+// Keep in the same order as `Uniforms` in Lens.mm.
 struct Uniforms {
-    float2 resolution;
-    int lensCount;
-    float time;
-    float lensHeight;
-    float edgeSoftness;
-    float lensSlope;
-    float minLevel;
-    float maxLevel;
+    float2 viewSize;     // points
+    float  scale;        // drawable pixels per point
+    int    lensCount;
+    float  time;
+    float  bevel;        // width of the curved edge, points
+    float  slope;        // profile exponent (1 = circular arc)
+    float  minLevel;     // height levels
+    float  maxLevel;
+    float  thickness;    // slab height at the plateau, points
+    float  ior;
+    float  dispersion;   // IOR spread between red and blue
+    float  frost;        // backdrop blur, mip level
+    float  magnify;      // pull toward the lens centre on the plateau
+    float  saturation;
+    float  tint;         // adaptive lighten / darken
+    float  rim;          // Fresnel rim + specular
+    float  shadow;       // drop shadow strength
+    float  merge;        // smooth-union radius between lenses, points
+    float  paintGain;    // painted height, points per unit of paint
+    float  backdropLevels; // mip count of the backdrop texture
+    float  warp;         // the February look: displacement along the slope, points per unit slope
 };
 
-// Polynomial Smooth Max (for blending and shape smoothing)
-// Returns approx max(a, b) but smooths the intersection.
-float smax(float a, float b, float k) {
-    float h = clamp(0.5 + 0.5 * (a - b) / k, 0.0, 1.0);
-    return mix(b, a, h) + k * h * (1.0 - h);
+// ---------------------------------------------------------------- shape
+
+float sdRoundBox(float2 p, float2 b, float r) {
+    r = min(r, min(b.x, b.y));
+    float2 q = abs(p) - b + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
 
-// Polynomial Smooth Min (for blending)
 float smin(float a, float b, float k) {
+    if (k <= 0.0) return min(a, b);
     float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
     return mix(b, a, h) - k * h * (1.0 - h);
 }
 
-// Smooth Rounded Rectangle Function with Seamless Distance Field Blending
-float getLensHeight(float2 uv, constant Lens *lenses, int count, float aspect, constant Uniforms &u) {
-    // Initialize with a large positive distance (far outside)
-    float minD = 1000.0;
-    
-    // Parameters
-    // k_shape is now controlled by lens.borderRadius
-    float k_blend = 0.15; // Blending strength between lenses (Liquid merge)
-    // float edge_softness = 0.025; // Controlled by Uniforms now
-
-    for (int i = 0; i < count; i++) {
-        float2 p = uv - lenses[i].position;
-        p.x *= aspect; 
-        
-        float2 halfSize = max(float2(lenses[i].size.x * aspect, lenses[i].size.y), float2(0.001));
-
-        // Signed Distance to Box Edges
-        float dx = abs(p.x) - halfSize.x;
-        float dy = abs(p.y) - halfSize.y;
-        
-        // Smooth Max of dimensions (Round Box Shape)
-        float d = smax(dx, dy, lenses[i].borderRadius);
-        
-        // Union of shapes: smin(d1, d2)
-        // We accumulate the SIGNED DISTANCE, not the height.
-        if (i == 0) minD = d;
-        else minD = smin(minD, d, k_blend);
+// Signed distance to the union, plus the index of the nearest lens (for magnification).
+float sceneSDF(float2 p, constant Lens *L, int n, float k, thread int &nearest) {
+    float d = 1e6;
+    float best = 1e6;
+    nearest = -1;
+    for (int i = 0; i < n; i++) {
+        float di = sdRoundBox(p - L[i].center, L[i].half_, L[i].radius);
+        if (di < best) { best = di; nearest = i; }
+        d = (i == 0) ? di : smin(d, di, k);
     }
-    
-    // Convert Final Combined Distance to Height
-    // Inside the union shape, minD is negative.
-    // We want a flat plateau with soft edges.
-    // We use the uniform edgeSoftness
-    float h = smoothstep(0.0, u.edgeSoftness, -minD);
-    
-    // Make the profile "rounder" (convex)
-    // smoothstep is S-shaped. pow(h, <1.0) pushes it up, making the "shoulder" rounder.
-    h = pow(h, u.lensSlope);
-    
-    // Apply Levels (Min/Max Output)
-    h = mix(u.minLevel, u.maxLevel, h);
-    
-    return h;
+    return d;
 }
 
-// Map determines coverage (for discarding fragments)
-float map(float2 uv, constant Lens *lenses, int count, float aspect, constant Uniforms &u) {
-    // If height is negligible, we are outside
-    return (getLensHeight(uv, lenses, count, aspect, u) > 0.001) ? -1.0 : 1.0; 
+// Height profile from the distance: 0 outside, rising over `bevel` to a plateau.
+float profile(float d, constant Uniforms &u) {
+    float t = clamp(-d / max(u.bevel, 0.5), 0.0, 1.0);
+    float arc = sqrt(max(0.0, 1.0 - (1.0 - t) * (1.0 - t)));  // quarter circle: steep at the rim
+    float h = pow(arc, max(u.slope, 0.05));
+    return (d < 0.0) ? mix(u.minLevel, u.maxLevel, h) : 0.0;
 }
 
-float getHeight(float2 uv, constant Lens *lenses, int count, float aspect, constant Uniforms &u) {
-    return getLensHeight(uv, lenses, count, aspect, u);
+// ---------------------------------------------------------------- full-screen triangle
+
+struct VOut { float4 position [[position]]; };
+
+vertex VOut vertex_main(uint vid [[vertex_id]]) {
+    float2 p = float2((vid << 1) & 2, vid & 2);
+    VOut o;
+    o.position = float4(p * 2.0 - 1.0, 0.0, 1.0);
+    return o;
 }
 
-vertex VertexOut vertex_main(uint vertexID [[vertex_id]],
-                             constant float4 *vertices [[buffer(0)]]) {
-    VertexOut out;
-    float4 v = vertices[vertexID];
-    out.position = float4(v.x, v.y, 0.0, 1.0);
-    out.uv = v.zw;
-    out.screenUV = float2(v.z, v.w);
-    return out;
+// ---------------------------------------------------------------- backdrop
+
+constexpr sampler sLin(filter::linear, mip_filter::linear, address::clamp_to_edge);
+
+float3 backdrop(texture2d<float> tex, float2 uv, float lod) {
+    if (lod < 0.25) return tex.sample(sLin, uv).rgb;
+    // A small rotated tap pattern at the chosen mip hides the mip's blockiness.
+    float2 texel = exp2(lod) / float2(tex.get_width(), tex.get_height());
+    float3 c = tex.sample(sLin, uv, level(lod)).rgb * 0.36;
+    c += tex.sample(sLin, uv + texel * float2( 0.9,  0.4), level(lod)).rgb * 0.16;
+    c += tex.sample(sLin, uv + texel * float2(-0.4,  0.9), level(lod)).rgb * 0.16;
+    c += tex.sample(sLin, uv + texel * float2(-0.9, -0.4), level(lod)).rgb * 0.16;
+    c += tex.sample(sLin, uv + texel * float2( 0.4, -0.9), level(lod)).rgb * 0.16;
+    return c;
 }
 
-fragment float4 fragment_main(VertexOut in [[stage_in]],
-                              texture2d<float> screenTexture [[texture(0)]],
-                              texture2d<float> heightMap [[texture(1)]], // New Height Map Texture
-                              constant Uniforms &u [[buffer(0)]],
-                              constant Lens *lenses [[buffer(1)]]) {
-    
-    float aspect = u.resolution.x / u.resolution.y;
-    constexpr sampler s(mag_filter::linear, min_filter::linear);
-    
-    // 1. Basic Shape Check (Lenses + Paint)
-    float d = map(in.uv, lenses, u.lensCount, aspect, u);
-    float paintHeight = heightMap.sample(s, in.uv).r; // Sample Paint Height
-    
-    if (d > 0.001 && paintHeight <= 0.001) discard_fragment(); // Clip if outside both
-    
-    // 2. Coherent Normal Calculation (The Fix)
-    // Instead of derived raw distance (which has X artifacts),
-    // we derive the gradient of our smooth 'Height Map'.
-    float2 eps = float2(0.002, 0.0);
-    
-    // Total Height = Lens Height + Paint Height
-    float hC = getHeight(in.uv, lenses, u.lensCount, aspect, u) + paintHeight;
-    float hX = (getHeight(in.uv + eps.xy, lenses, u.lensCount, aspect, u) + heightMap.sample(s, in.uv + eps.xy).r) - hC;
-    float hY = (getHeight(in.uv + eps.yx, lenses, u.lensCount, aspect, u) + heightMap.sample(s, in.uv + eps.yx).r) - hC;
-    
-    // We do NOT normalize. We want the flat center to have (0,0) offset.
-    // Use u.lensHeight for Normal Strength
-    // For paint, we can use a fixed multiplier or uniform if we want.
-    // Let's assume paintHeight 0..1 is roughly equivalent to lensHeight scale.
-    float2 normal = float2(hX, hY) * u.lensHeight; 
-
-    
-    // 3. Optical Refraction (Coherent)
-    // Only bend light where the normal exists (edges). Center is flat.
-    float refractionStrength = 0.05; 
-    float dispersionStrength = 0.015; 
-    
-    // Chromatic Aberration (Dispersion)
-    float2 rUV = in.screenUV - normal * (refractionStrength + dispersionStrength);
-    float2 gUV = in.screenUV - normal * refractionStrength;
-    float2 bUV = in.screenUV - normal * (refractionStrength - dispersionStrength);
-    
-    float r = screenTexture.sample(s, rUV).r;
-    float g = screenTexture.sample(s, gUV).g;
-    float b = screenTexture.sample(s, bUV).b;
-    
-    // 4. Visual Polish
-    float3 col = float3(r, g, b);
-    
-    // Add a very subtle glass gloss, but NO white border
-    // This adds a tiny bit of "light" to the top-left of the bevels for 3D feel
-    float light = dot(normal, normalize(float2(-1.0, -1.0)));
-    col += float3(1.0) * smoothstep(0.0, 1.0, light) * 0.15;
-
-    // Saturation Boost (Liquid Glass Look)
-    float3 gray = dot(col, float3(0.299, 0.587, 0.114));
-    col = mix(gray, col, 1.2);
-
-    return float4(col, 1.0);
+// Horizontal distance (points) a vertical ray covers inside a slab of height z under normal n.
+float2 refractOffset(float3 n, float z, float ior) {
+    float3 r = refract(float3(0, 0, -1), n, 1.0 / ior);
+    return r.xy / max(-r.z, 0.05) * z;
 }
-// --- Stroke Rendering ---
 
-struct PointVertexOut {
+// ---------------------------------------------------------------- glass
+
+fragment float4 fragment_main(VOut in [[stage_in]],
+                              texture2d<float> screen [[texture(0)]],
+                              texture2d<float> paint  [[texture(1)]],
+                              constant Uniforms &u    [[buffer(0)]],
+                              constant Lens *lenses   [[buffer(1)]]) {
+    float2 p = in.position.xy / u.scale;          // points
+    float px = 1.0 / u.scale;                     // one pixel in points
+    float2 uv = p / u.viewSize;
+
+    // Shape and the painted layer.
+    int nearest;
+    float d = sceneSDF(p, lenses, u.lensCount, u.merge, nearest);
+    float paintH = max(paint.sample(sLin, uv).r, 0.0) * u.paintGain;
+
+    float shadowReach = 6.0 + 40.0 * u.shadow;
+    if (d > shadowReach && paintH < 0.01) discard_fragment();
+
+    // Surface height z(p) and its gradient.
+    float e = 0.75;
+    int tmp;
+    float hC = profile(d, u);
+    float hX = profile(sceneSDF(p + float2(e, 0), lenses, u.lensCount, u.merge, tmp), u);
+    float hY = profile(sceneSDF(p + float2(0, e), lenses, u.lensCount, u.merge, tmp), u);
+    float2 duv = float2(e, e) / u.viewSize;
+    float pX = max(paint.sample(sLin, uv + float2(duv.x, 0)).r, 0.0) * u.paintGain;
+    float pY = max(paint.sample(sLin, uv + float2(0, duv.y)).r, 0.0) * u.paintGain;
+
+    float z = u.thickness * hC + paintH;
+    float2 grad = float2(u.thickness * (hX - hC) + (pX - paintH),
+                         u.thickness * (hY - hC) + (pY - paintH)) / e;
+    float3 n = normalize(float3(-grad, 1.0));
+
+    // Coverage: the lens edge, antialiased, or the painted layer fading in.
+    float covLens = clamp(0.5 - d / px, 0.0, 1.0);
+    float covPaint = smoothstep(0.02, 0.6, paintH);
+    float cov = max(covLens, covPaint);
+
+    // Drop shadow, drawn where the glass is not.
+    float4 shade = float4(0.0);
+    if (u.shadow > 0.0 && d > -u.bevel) {
+        int t2;
+        float ds = sceneSDF(p - float2(0, 4.0 + 6.0 * u.shadow), lenses, u.lensCount, u.merge, t2);
+        float a = u.shadow * 0.32 * exp(-max(ds, 0.0) / (4.0 + 18.0 * u.shadow));
+        shade = float4(0, 0, 0, a);
+    }
+    if (cov <= 0.0) return shade;
+
+    // Magnification toward the nearest lens centre, strongest on the plateau.
+    float2 mag = float2(0);
+    if (nearest >= 0 && covLens > 0.0)
+        mag = (lenses[nearest].center - p) * u.magnify * hC;
+
+    // Refraction with dispersion: one IOR per channel.
+    float lod = u.frost;
+    // WARP adds the non-physical push along the slope that made the original painted look; it
+    // scales with dispersion so the colour fringes stay proportional.
+    float2 w = -grad * u.warp;
+    float2 oR = refractOffset(n, z, u.ior - u.dispersion) + w * (1.0 + u.dispersion * 4.0);
+    float2 oG = refractOffset(n, z, u.ior) + w;
+    float2 oB = refractOffset(n, z, u.ior + u.dispersion) + w * (1.0 - u.dispersion * 4.0);
+    float3 col;
+    col.r = backdrop(screen, (p + mag + oR) / u.viewSize, lod).r;
+    col.g = backdrop(screen, (p + mag + oG) / u.viewSize, lod).g;
+    col.b = backdrop(screen, (p + mag + oB) / u.viewSize, lod).b;
+
+    // Saturation.
+    float lum = dot(col, float3(0.2126, 0.7152, 0.0722));
+    col = max(mix(float3(lum), col, u.saturation), 0.0);
+
+    // Adaptive tint: lighten over dark backdrops, darken a touch over bright ones.
+    float bgL = dot(screen.sample(sLin, uv, level(max(u.backdropLevels - 4.0, 0.0))).rgb,
+                    float3(0.2126, 0.7152, 0.0722));
+    col = mix(col, float3(bgL > 0.5 ? 0.0 : 1.0), u.tint * (bgL > 0.5 ? 0.10 : 0.16));
+
+    // Fresnel rim and two specular lights (top-left key, bottom-right fill), as on Liquid Glass.
+    // The light is a band along the rim, facing a key light at the top-left and a weaker fill at the
+    // bottom-right; n.xy points outward and grows with the slope, so the band follows the bevel.
+    float fres = pow(1.0 - clamp(n.z, 0.0, 1.0), 2.0);
+    float s2 = length(n.xy);
+    float2 dir = s2 > 1e-4 ? n.xy / s2 : float2(0);
+    float2 Lk = normalize(float2(-0.6, -0.8));
+    float key  = pow(max(dot(dir,  Lk), 0.0), 2.0);
+    float fill = pow(max(dot(dir, -Lk), 0.0), 2.0) * 0.5;
+    float band = smoothstep(0.05, 0.7, s2) * (key + fill);
+    float edgeLine = smoothstep(1.6 * px + 0.6, 0.0, abs(d + 0.6)) * covLens * (0.35 + key + fill);
+    col += u.rim * (fres * 0.25 + band * 0.45 + edgeLine * 0.35);
+
+    col = clamp(col, 0.0, 1.0);
+    // Premultiplied out: glass over its own shadow.
+    return float4(col * cov, cov) + shade * (1.0 - cov);
+}
+
+// ---------------------------------------------------------------- paint
+
+struct DabOut {
     float4 position [[position]];
     float size [[point_size]];
     float intensity;
 };
 
-vertex PointVertexOut vertex_brush(uint vertexID [[vertex_id]],
-                                   constant vector_float2 *points [[buffer(0)]],
-                                   constant float *intensities [[buffer(1)]],
-                                   constant float *sizes [[buffer(2)]],
-                                   constant Uniforms &u [[buffer(3)]]) {
-    PointVertexOut out;
-    float2 p = points[vertexID];
-    out.position = float4(p.x * 2.0 - 1.0, (1.0 - p.y) * 2.0 - 1.0, 0.0, 1.0);
-    out.size = sizes[vertexID] * u.resolution.y; // Scale relative to screen height
-    out.intensity = intensities[vertexID];
-    return out;
+struct Dab { float2 p; float size; float intensity; };  // points, diameter in points
+
+vertex DabOut vertex_brush(uint vid [[vertex_id]],
+                           constant Dab *dabs [[buffer(0)]],
+                           constant float2 &viewSize [[buffer(1)]],
+                           constant float &texScale [[buffer(2)]]) {
+    Dab b = dabs[vid];
+    DabOut o;
+    float2 ndc = b.p / viewSize * 2.0 - 1.0;
+    o.position = float4(ndc.x, -ndc.y, 0, 1);
+    o.size = b.size * texScale;
+    o.intensity = b.intensity;
+    return o;
 }
 
-fragment float4 fragment_brush(PointVertexOut in [[stage_in]],
-                               float2 pointCoord [[point_coord]]) {
-    float2 centered = pointCoord - 0.5;
-    float dist = length(centered) * 2.0; 
-    float falloff = smoothstep(1.0, 0.0, dist); 
-    // Additive blending: alpha affects how much is added
-    return float4(in.intensity * falloff, 0, 0, falloff * 0.1); 
+fragment float4 fragment_brush(DabOut in [[stage_in]], float2 pc [[point_coord]]) {
+    float r = length(pc - 0.5) * 2.0;
+    float f = smoothstep(1.0, 0.0, r);
+    f *= f;
+    return float4(in.intensity * f * 0.05, 0, 0, 1);
 }
